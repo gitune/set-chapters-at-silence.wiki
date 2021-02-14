@@ -1,0 +1,134 @@
+# はじめに
+
+こちらのWikiにRyzen5-3550H搭載のベアボーン、ASUS PB50-BBR014を用いてハードウェアアクセラレーションの効いた録画サーバを構築した際のもろもろを記録します。
+
+## 利用ハードウェア他
+
+* [ASUS MiniPC PB50-BBR014](https://www.asus.com/jp/Mini-PCs/Mini-PC-PB50/) (Ryzen5-3500H)
+  * ベアボーンなので別途DDR4-2400 16GB, M.2 SSD 500GBを追加
+  * OSは[Ubuntu 20.04LTS](https://wiki.ubuntu.com/FocalFossa/ReleaseNotes)を利用
+* [PLEX PX-W3U4](http://www.plex-net.co.jp/product/px-w3u4/)
+* [ICカードリーダSCM SCR3310/v2.0](https://www.amazon.co.jp/gp/product/B0085H4YZC)
+
+# 最適なエンコード方法を探して
+
+[Mirakurun](https://github.com/Chinachu/Mirakurun)、[EPGStation](https://github.com/l3tnun/EPGStation)と、上記のようなハードウェアセットを用いてUbuntuベースの録画サーバを構築するための情報は昨今かなり充実しており、ググれば比較的誰でも容易に安定した録画サーバを構築できる状況となっています(今回もEPGStationがdockerベースで動くようになるところまでは数時間で終わりました)。ただし今回はそうやってただ構築しただけだと面白くないので、
+
+* どうせなら、もはやH.264ではなくH.265/HEVCベースの録画サーバとしてみたい
+* やるからにはRyzen内蔵GPUによるハードウェアアクセラレーションも利用したい
+
+という辺りを目標としました。
+
+さてそうなると、まずはじめに詰めておきたいのがTSをH.265/HEVC mp4にエンコードする際のffmpegのオプションです。使ったことのある方はお分かりのように、ffmpegは非常に多機能(多機能すぎるとも言う)な反面、オプションの種類や指定方法が複雑怪奇な状態となっており、自身の目的を達成するための最適なオプションを見つけるのが非常に難しい状況となっています。一つ一つ読み解きつつ解析していくのも楽しそうでちょっと魅力的ではあったんですが、今回はタイムリミットが決まっていることもあり(1月クールが終わる3月末までには今の録画環境をリプレイス出来るような完成度に持って行きたい)、インターネット上に蓄積されている先人達の知恵を最大限活用させていただくことにしました。
+
+## なぜハードウェアエンコーダか
+
+ところで、最初からハードウェアエンコーダが使いたいとは思っていたものの、やはり実際に比較もせずに決めてしまうのはアレだ、ということで、libx265を用いたソフトウェアエンコードとhevc_vaapiを用いたハードウェアエンコードの比較試験は一番最初に行いました。結果としての印象は、
+
+* 出力される絵のクオリティ、また圧縮率とも、ソフトウェアエンコーダであるlibx265の方がかなり上
+  * 実写系の動画で同程度の品質に見えるよう調整すると、hevc_vaapiの方が倍くらいファイルサイズが大きくなりました。
+* ただしエンコード時間は3～4倍程度の差がある
+  * hevc_vaapiが1.2～1.7倍速くらいでエンコード出来るのに対し、libx265は`-crf 23 -preset veryfast`指定で0.5倍速くらいになりました。
+
+またこれが実はハードウェアエンコーダで行きたいと決めた最大の理由だったりしますが、当たり前ですがソフトウェアエンコーダであるlibx265の場合、エンコード中はCPUは全開で動作するため、PCのファンも全開となります。PB50は低負荷時は非常に静かなMiniPCなのですが、負荷がかかるとノートPCでウィルススキャンが走った時のような勢いでファンが回り、さすがにちょっと気になるため、今回はハードウェアエンコードで行こう、と決めました。(しかし、ハードウェアエンコードでもGPUは全開で回っているはずなんですがファンは静かなままです。これちょっと不思議。単にファン制御が正しく追いついていないだけだったり？)
+
+## エンコーディングスクリプト
+
+で、最初から結論ですが、H.265/HEVCにエンコードするためのスクリプトは下記のようになりました。
+
+```
+#!/bin/bash
+
+set -ex
+
+# 音声多重放送時のみ主音声をエンコード
+if [ ${AUDIOCOMPONENTTYPE} -eq 2 ]; then
+    DUAL_MONO_MODE="-dual_mono_mode main"
+else
+    DUAL_MONO_MODE=""
+fi
+
+# AMD用hevc_vaapi encoder制約回避
+WIDTH=$(${FFPROBE} -v quiet -show_entries stream=width -of default=noprint_wrappers=1 -select_streams v "${INPUT}" | head -1 | sed -r 's/width=([0-9]+)/\1/')
+if [ ${WIDTH} -eq 1440 ]; then
+    CROP_RIGHT=":crop_right=32"
+else
+    CROP_RIGHT=""
+fi
+
+# mktemp
+TMPFILE=$(mktemp --suffix=.mp4)
+
+# encode
+${FFMPEG} ${DUAL_MONO_MODE} -y -init_hw_device vaapi=hw -hwaccel_device /dev/dri/renderD128 -filter_hw_device hw -f mpegts -i "${INPUT}" -vf "format=nv12,hwupload,deinterlace_vaapi" -c:v hevc_vaapi -rc_mode 1 -qp 28 -bsf:v "hevc_metadata=crop_bottom=8${CROP_RIGHT}" -c:a aac -b:a 192k -f mp4 ${TMPFILE}
+
+# set chapters
+SCRIPT_DIR=$(cd $(dirname $0); pwd)
+${SCRIPT_DIR}/set_chapters.pl ${TMPFILE} "${OUTPUT}"
+
+# remove tmpfile
+rm ${TMPFILE}
+```
+
+細々と処理していますが(おそらく今後さらにチューニングしないといけない部分もありそう)、とりあえず順番に上記指定に至った道程を記録します。
+
+## ffmpegのオプション
+
+まずちょっと順番前後しますが、ffmpegのオプションから見てみます。
+
+```
+# encode
+${FFMPEG} ${DUAL_MONO_MODE} -y -init_hw_device vaapi=hw -hwaccel_device /dev/dri/renderD128 \
+-filter_hw_device hw -f mpegts -i "${INPUT}" -vf "format=nv12,hwupload,deinterlace_vaapi" \
+-c:v hevc_vaapi -rc_mode 1 -qp 28 -bsf:v "hevc_metadata=crop_bottom=8${CROP_RIGHT}" \
+-c:a aac -b:a 192k -f mp4 ${TMPFILE}
+```
+
+Ryzenの内蔵GPUで利用可能なハードウェアアクセラレーション方式はIntel発祥のvaapiとなりますので([こちら](https://trac.ffmpeg.org/wiki/Hardware/VAAPI)や[こちら](https://wiki.archlinux.org/index.php/FFmpeg)のページなどが参考になりました)、そちらの利用を前提とした上で上記オプションのポイントを箇条書きで書くと、
+
+1. (巷の例では必ずと言って良いほど指定されている)ハードウェアデコードは用いず、入力ストリームをソフトウェアでデコード後`hwupload`フィルタを用いてハードウェアサーフェスへ画像を転送している
+   * ハードウェアデコードとソフトウェアデコードを比較してみたところ、圧倒的にソフトウェアデコードの方が出力される絵のクオリティが高かったのでハードウェアデコードは行わないことにしました。
+   * また巷のvaapiを用いたIntelベースチップでの(QSVでの)例では`-filter-hw-device hw`を指定せずとも動いているものばかりでしたが、AMD GPUの場合特有なのかこちらの環境では上記のように明示的にフィルターデバイスを指定してあげないと`hwupload`フィルタが動作しませんでした。同様にハードウェアサーフェスへ転送前のformatも巷の例では`hevc_vaapi`の場合`p010`としているものが多かったですが、Ryzenの場合は`h264_vaapi`の例に出てくる`nv12`の方を指定しないと動きませんでした。
+2. Deinterlace処理はハードウェアで、Scaling(画像の拡大縮小)は行わない
+3. `-rc_mode 1`でCQP(Constant Quality)モードを指定し、`-qp 28`で品質とビットレートのバランスを指定している(大きいほど画質悪化・ファイルサイズ小)
+   * ちなみに`-rc_mode 2`のCBR(Constant Bitrate)モードを使うと、エンコードは出来るものの上手く再生できないムービーとなりました。
+   * ソフトウェアエンコーダであるlibx265やlibx264で利用可能な多くのオプションのほとんどはハードウェアエンコーダである`hevc_vaapi`では効果がないらしく、指定しても全く出力結果に変化がないオプションがほとんどでした。[公式マニュアル](https://ffmpeg.org/ffmpeg-all.html#VAAPI-encoders)にあるとおり、`-g`(GOP size)オプションなどは数少ない例外で、例えば`-g 300`などと指定することで2%ほど出力されるサイズを小さくすることも可能でしたが、そこまで大きな効果が認められなかったので今回はオプションをできる限り単純化しておくことを優先して付与していません。
+4. ビットストリームフィルタで出力画像の右端・下端をcropしている
+   * こちらが最後に悩んだ点ですが、hevc_vaapiでエンコードするとエンコード後のムービーのdimentionがおかしくなる(1920x1080→1920x1088とか、1440x1080→1472x1088とか)、という問題がありました。こちらいかにもalignmentの問題っぽいなぁ…と思いいろいろググったところ、[こちらのページ](https://gitlab.freedesktop.org/mesa/mesa/-/issues/2351#note_398505)がヒット。このコメントの方が書いてくれているようにbugっぽいですね。
+   * 上記スクリプトの冒頭で「AMD用hevc_vaapi encoder制約回避」と書いている部分は、ムービーの横幅を得てcrop量を計算する処理です。
+5. 音声はcopyでも良かったが、一旦デコードしないとエラーになることがあったため再エンコードしている
+
+また最初に行っている音声多重放送時の処理は公式サイトでのissueのやりとりで提案されていたworkaroundをそのまま利用させていただいています。
+
+## チャプター設定
+
+今回、今まで利用していた録画環境での使い勝手を落としたくない、という点から、CM区間の前後にチャプターを打ちたいと思っていました(フレーム単位でCM判定してCMカットしたり、といったことまではやりたくなかった。単にCMを飛ばしたいときに飛ばせればよいだけ)。今回の環境でそういったことを行う方法も軽くググってみたんですが、どれもちょっと大仰な感じで、単純にノンモン区間を検知してチャプター設定するだけなら簡単なのでは？と思い、2時間プログラミングで作ったのが[set-chapters-at-silence](https://github.com/gitune/set-chapters-at-silence)です。エンコード処理の最後にこちらでチャプター打ち込みを行っています。
+
+# 最後に
+
+上記エンコード用スクリプトを、EPGStationの`config.yml`に以下のような感じで指定して利用しています。
+
+```
+:
+encode:
+    - name: H.265
+      cmd: '/bin/bash %ROOT%/config/enc_hevc.sh'
+      suffix: .mp4
+      rate: 4.0
+      default: true
+    - name: H.264
+      cmd: '%NODE% %ROOT%/config/enc.js'
+      suffix: .mp4
+      rate: 4.0
+:
+```
+
+(H.264の方はdefaultのものです。)
+
+## 再生環境について
+
+ところで今回再生用クライアントとしては、昨年末に買ったChromecast with Google TVを使いたいと思っていました。H.264ではなくH.265で行く、といった場合に最初に気になるのは再生するクライアントとの互換性ですが、Androidは5.0以降でOSレベルでH.265/HEVCがサポートされているためか、今回試したVLC for Android、KodiどちらでもH.265ムービーを問題なく再生することが出来ました。(なおクライアント側でもハードウェアアクセラレーションを有効化している場合はコマ落ちなしに再生出来ましたが、ソフトウェアデコードとするとやはりコマ落ちするようでした。)
+
+VLCとKodiを比較すると、画質的にはVLCの方が多少良いように見えるものの、音ズレを起こすことがあるという致命的な欠点があったためとりあえず今はKodiをメインで使っています。
+
+とりあえずこれまでのところの進捗はここまで。お楽しみいただければ幸いでした。
