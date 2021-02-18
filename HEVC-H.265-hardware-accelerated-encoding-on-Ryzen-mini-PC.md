@@ -62,7 +62,7 @@ fi
 TMPFILE=$(mktemp --suffix=.mp4)
 
 # encode
-${FFMPEG} ${DUAL_MONO_MODE} -y -init_hw_device vaapi=hw -hwaccel_device /dev/dri/renderD128 -filter_hw_device hw -f mpegts -i "${INPUT}" -vf "format=nv12,hwupload,deinterlace_vaapi" -c:v hevc_vaapi -rc_mode 1 -qp 28 -bsf:v "hevc_metadata=crop_bottom=8${CROP_RIGHT}" -c:a aac -b:a 192k -f mp4 ${TMPFILE}
+${FFMPEG} ${DUAL_MONO_MODE} -y -init_hw_device vaapi=hw -hwaccel_device /dev/dri/renderD128 -filter_hw_device hw -f mpegts -i "${INPUT}" -vf "format=nv12,hwupload,deinterlace_vaapi" -c:v hevc_vaapi -rc_mode 1 -qp 27 -bsf:v "hevc_metadata=crop_bottom=8${CROP_RIGHT}" -c:a aac -b:a 192k -f mp4 ${TMPFILE}
 
 # set chapters
 SCRIPT_DIR=$(cd $(dirname $0); pwd)
@@ -82,7 +82,7 @@ rm ${TMPFILE}
 # encode
 ${FFMPEG} ${DUAL_MONO_MODE} -y -init_hw_device vaapi=hw -hwaccel_device /dev/dri/renderD128 \
 -filter_hw_device hw -f mpegts -i "${INPUT}" -vf "format=nv12,hwupload,deinterlace_vaapi" \
--c:v hevc_vaapi -rc_mode 1 -qp 28 -bsf:v "hevc_metadata=crop_bottom=8${CROP_RIGHT}" \
+-c:v hevc_vaapi -rc_mode 1 -qp 27 -bsf:v "hevc_metadata=crop_bottom=8${CROP_RIGHT}" \
 -c:a aac -b:a 192k -f mp4 ${TMPFILE}
 ```
 
@@ -92,7 +92,7 @@ Ryzenの内蔵GPUで利用可能なハードウェアアクセラレーション
    * ハードウェアデコードとソフトウェアデコードを比較してみたところ、圧倒的にソフトウェアデコードの方が出力される絵のクオリティが高かったのでハードウェアデコードは行わないことにしました。
    * また巷のvaapiを用いたIntelベースチップでの(QSVでの)例では`-filter-hw-device hw`を指定せずとも動いているものばかりでしたが、AMD GPUの場合特有なのかこちらの環境では上記のように明示的にフィルターデバイスを指定してあげないと`hwupload`フィルタが動作しませんでした。同様にハードウェアサーフェスへ転送前のformatも巷の例では`hevc_vaapi`の場合`p010`としているものが多かったですが、Ryzenの場合は`h264_vaapi`の例に出てくる`nv12`の方を指定しないと動きませんでした。
 2. Deinterlace処理はハードウェアで、Scaling(画像の拡大縮小)は行わない
-3. `-rc_mode 1`でCQP(Constant Quality)モードを指定し、`-qp 28`で品質とビットレートのバランスを指定している(大きいほど画質悪化・ファイルサイズ小)
+3. `-rc_mode 1`でCQP(Constant Quality)モードを指定し、`-qp 27`で品質とビットレートのバランスを指定している(大きいほど画質悪化・ファイルサイズ小)
    * ちなみに`-rc_mode 2`のCBR(Constant Bitrate)モードを使うと、エンコードは出来るものの上手く再生できないムービーとなりました。
    * ソフトウェアエンコーダであるlibx265やlibx264で利用可能な多くのオプションのほとんどはハードウェアエンコーダである`hevc_vaapi`では効果がないらしく、指定しても全く出力結果に変化がないオプションがほとんどでした。[公式マニュアル](https://ffmpeg.org/ffmpeg-all.html#VAAPI-encoders)にあるとおり、`-g`(GOP size)オプションなどは数少ない例外で、例えば`-g 300`などと指定することで2%ほど出力されるサイズを小さくすることも可能でしたが、そこまで大きな効果が認められなかったので今回はオプションをできる限り単純化しておくことを優先して付与していません。
 4. ビットストリームフィルタで出力画像の右端・下端をcropしている
