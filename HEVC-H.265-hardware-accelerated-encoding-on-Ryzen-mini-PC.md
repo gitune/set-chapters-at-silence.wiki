@@ -124,7 +124,7 @@ fi
 TMPFILE=$(mktemp --suffix=.mp4)
 
 # encode
-${FFMPEG} ${DUAL_MONO_MODE} -y -f mpegts -i "${INPUT}" -vf "yadif" -c:v libx265 -crf 24 -preset veryfast -c:a aac -b:a 192k -f mp4 ${TMPFILE}
+${FFMPEG} ${DUAL_MONO_MODE} -y -f mpegts -i "${INPUT}" -vf "yadif=0:-1:1" -c:v libx265 -crf 24 -preset veryfast -c:a aac -b:a 192k -f mp4 ${TMPFILE}
 
 # set chapters
 SCRIPT_DIR=$(cd $(dirname $0); pwd)
