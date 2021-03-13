@@ -38,7 +38,7 @@
 
 で、最初から結論ですが、H.265/HEVCにエンコードするためのスクリプトは下記のようになりました。
 
-```
+```sh:enc_hevc.sh
 #!/bin/bash
 
 set -ex
@@ -78,7 +78,7 @@ rm ${TMPFILE}
 
 まずちょっと順番前後しますが、ffmpegのオプションから見てみます。
 
-```
+```sh
 # encode
 ${FFMPEG} ${DUAL_MONO_MODE} -y -init_hw_device vaapi=hw -hwaccel_device /dev/dri/renderD128 \
 -filter_hw_device hw -f mpegts -i "${INPUT}" -vf "format=nv12,hwupload,deinterlace_vaapi" \
@@ -102,13 +102,13 @@ Ryzenの内蔵GPUで利用可能なハードウェアアクセラレーション
 
 また最初に行っている音声多重放送時の処理は公式サイトでのissueのやりとりで提案されていたworkaroundをそのまま利用させていただいています。
 
-## やっぱりソフトウェアエンコーダへ(2021/02/21追記)
+## やっぱりソフトウェアエンコーダへ(2021/02/21)
 
 上記設定のハードウェアエンコーダで1週間ほどいろいろエンコードしてみましたが、ファイルサイズと画質のバランスはそこそこ良いものの、再生に利用しているChromecast with Google TV(CPUはAmLogic S905Dというクアッドコアの石らしい)上のKodiだと、ときどきframe落ちしていることが気になりました(チルト／パンするシーンやスタッフロールなど一定速度で動く場面で分かりやすい)。Kodi側の設定をいろいろ切り替えてみても完全には直せなかったのですが、試しにソフトウェアエンコーダである`libx265`でエンコードしたもので比較してみると、こちらの方がかなりframe落ちしづらいことが判明。予想ですが、`hevc_vaapi`で使える唯一のモード、CQPですと時にビットレートが非常に大きくなってしまうことがあるところ、`libx265`では利用できるCRFモードならばピークが抑えられるため安定して再生出来る、といったことが理由でしょうか。
 
 そんなわけで、エンコード用スクリプトは下記のように修正してみました。ハードウェアエンコーダ固有の制約への対応がないことや`preset`が使えるのでコマンドラインはかなりシンプル。Ryzen5-3550Hですと、ソフトウェアエンコーダでも1.2倍速くらいでH.265/HEVCエンコード可能です。ファンがうるさい問題はまた別途解決策を考えよう。なお、デインターレースのみハードウェアで行う方法も試してみましたが、品質には大差なくエンコード時間はむしろ延びてしまったので止めました。
 
-```
+```sh:enc_hevc.sh
 #!/bin/bash
 
 set -ex
@@ -132,6 +132,88 @@ ${SCRIPT_DIR}/set_chapters.pl ${TMPFILE} "${OUTPUT}"
 
 # remove tmpfile
 rm ${TMPFILE}
+```
+
+## エンコード用スクリプト微修正(2021/03/13)
+
+自宅の録画サーバはフルスピードでソフトウェアエンコードすると結構ファンがうるさいので、エンコード時にはCPUの最大クロックを制約してファンが全開で回らないようにしました。下記のようなsh scriptをdocker host側に用意し、あらかじめ公開鍵を置いてsshで叩けるようにしています。
+
+```sh:slowdown_cpufreq.sh
+#!/bin/bash
+for n in $(/usr/bin/seq 0 7); do
+    /usr/bin/cpufreq-set -c ${n} --min 1.4GHz --max 1.7GHz
+#    /usr/bin/cpufreq-set -c ${n} --min 1.4GHz --max 2.1GHz
+done
+```
+```sh:recovery_cpufreq.sh
+#!/bin/bash
+for n in $(/usr/bin/seq 0 7); do
+    /usr/bin/cpufreq-set -c ${n} --min 1.4GHz --max 2.1GHz
+done
+```
+
+EPGStationは録画済み番組ファイルの場所やファイル名を絶対PATHで覚えているのに、エンコード後ファイル移動のための手段が見当たらなかったため、エンコード時に指定されたINPUTがもしすでにH.265/HEVCでエンコードされたファイルだったら単に`cp`する、という分岐を設けてみました。また本家のエンコード用スクリプトで行っているINTシグナルによる中断処理についても対応してみました。上記もろもろを追加した現時点のエンコード用スクリプトは以下の通りです。
+
+```sh:enc_hevc.sh
+#!/bin/bash
+
+set -ex
+
+# be cancellable
+exit_by_sigint() {
+    # kill children
+    kill -INT -$$
+    # clean up tmpfile
+    if [ -n "${TMPFILE}" -a -f "${TMPFILE}" ]; then
+        rm -f ${TMPFILE}
+    fi
+    exit 1
+}
+trap exit_by_sigint INT
+
+# HEVCにencode済みだった場合は単にcopyする(失敗したら通常処理)
+CODEC=$(${FFPROBE} -v quiet -show_entries stream=codec_name -of default=noprint_wrappers=1 -select_streams v "${INPUT}" | head -1 | sed -r 's/codec_name=(.+)$/\1/')
+if [ "${CODEC}" = "hevc" ]; then
+    OUTPUT_DIR=$(dirname "${OUTPUT}")
+    mkdir -p "${OUTPUT_DIR}" && cp -f "${INPUT}" "${OUTPUT}" && exit 0
+fi
+
+# 音声多重放送時のみ主音声をエンコード
+if [ ${AUDIOCOMPONENTTYPE} -eq 2 ]; then
+    DUAL_MONO_MODE="-dual_mono_mode main"
+else
+    DUAL_MONO_MODE=""
+fi
+
+# AMD用hevc_vaapi encoder制約回避
+#WIDTH=$(${FFPROBE} -v quiet -show_entries stream=width -of default=noprint_wrappers=1 -select_streams v "${INPUT}" | head -1 | sed -r 's/width=([0-9]+)/\1/')
+#if [ ${WIDTH} -eq 1440 ]; then
+#    CROP_RIGHT=":crop_right=32"
+#else
+#    CROP_RIGHT=""
+#fi
+
+# mktemp
+TMPFILE=$(mktemp --suffix=.mp4)
+
+# slow down CPU freq.
+ssh -o StrictHostKeyChecking=accept-new ${DOCKER_HOST} /root/bin/slowdown_cpufreq.sh
+
+# encode
+# hardware encoding
+#nice -n 19 ${FFMPEG} ${DUAL_MONO_MODE} -y -init_hw_device vaapi=hw -hwaccel_device /dev/dri/renderD128 -filter_hw_device hw -f mpegts -i "${INPUT}" -vf "format=nv12,hwupload,deinterlace_vaapi" -c:v hevc_vaapi -rc_mode 1 -qp 27 -bsf:v "hevc_metadata=crop_bottom=8${CROP_RIGHT}" -c:a aac -b:a 192k -f mp4 ${TMPFILE}
+# software encoding
+nice -n 19 ${FFMPEG} ${DUAL_MONO_MODE} -y -i "${INPUT}" -vf "yadif=0:-1:1" -pix_fmt yuv420p10le -c:v libx265 -crf 24 -c:a aac -b:a 192k -sn -dn -ignore_unknown -f mp4 ${TMPFILE}
+
+# recovery CPU freq.
+ssh -o StrictHostKeyChecking=accept-new ${DOCKER_HOST} /root/bin/recovery_cpufreq.sh
+
+# set chapters
+SCRIPT_DIR=$(cd $(dirname $0); pwd)
+${SCRIPT_DIR}/set_chapters.pl ${TMPFILE} "${OUTPUT}"
+
+# remove tmpfile
+rm -f ${TMPFILE}
 ```
 
 ## チャプター設定
@@ -163,6 +245,10 @@ encode:
 
 ところで今回再生用クライアントとしては、昨年末に買ったChromecast with Google TVを使いたいと思っていました。H.264ではなくH.265で行く、といった場合に最初に気になるのは再生するクライアントとの互換性ですが、Androidは5.0以降でOSレベルでH.265/HEVCがサポートされているためか、今回試したVLC for Android、KodiどちらでもH.265ムービーを問題なく再生することが出来ました。(なおクライアント側でもハードウェアアクセラレーションを有効化している場合はコマ落ちなしに再生出来ましたが、ソフトウェアデコードとするとやはりコマ落ちするようでした。)
 
-VLCとKodiを比較すると、画質的にはVLCの方が多少良いように見えるものの、音ズレを起こすことがあるという致命的な欠点があったためとりあえず今はKodiをメインで使っています。
+VLCとKodiを比較すると、画質的にはVLCの方が多少良いように見えるものの、音ズレを起こすことがあるという致命的な欠点があったためとりあえず今はKodiをメインで使っています。Chromecast with Google TVのコントローラの上下でチャプタージャンプ出来るKodiの操作性は最高です。
+
+### バンディングアーティファクトについて
+
+我が家の有機ELテレビ、LG CXの場合、ときどきバンディングアーティファクト(緩やかなグラデーション部分に現れる縞々)が目立つことがあるんですが、ffmpegでdeband filterをかけるよりも、TVの設定で「スムーズグラデーション」を「強」設定でかける方が出力としてはマシになるようです。どちらも出力される絵の品質には少なからず悪影響があるんですが、TVでの処理の方がまだマシ、といったところ。
 
 とりあえずこれまでのところの進捗はここまで。お楽しみいただければ幸いでした。
