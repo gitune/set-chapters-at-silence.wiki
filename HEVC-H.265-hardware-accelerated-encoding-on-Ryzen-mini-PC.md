@@ -216,6 +216,32 @@ ${SCRIPT_DIR}/set_chapters.pl ${TMPFILE} "${OUTPUT}"
 rm -f ${TMPFILE}
 ```
 
+## 音質向上(2021/03/23)
+
+ffmpegで音声をAACにてエンコードする場合、組み込みの`aac`エンコーダはお手軽ですが最高品質は`libfdk_aac`エンコーダらしい、と[公式ドキュメントに書いてあった](https://trac.ffmpeg.org/wiki/Encode/AAC)ので、docker imageから作り直してlibfdk_aacを利用する形に切り替えました。詳細は省略しますがベースとしているdocker imageが`l3tnun/epgstation:master-debian`の場合、
+
+1. libfdk_aacはnon-freeパッケージなので以下のようにsed等でnon-freeもインストール可能にする
+2. DEV package側に`libfdk-aac-dev`を追加
+3. installされるpackageに`libfdk-aac1`を追加
+4. ffmpegのconfigure時に`--enable-libfdk-aac`を追加
+5. ffmpegのaudio codec指定を`-c:a libfdk_aac -vbr 5`に変更
+
+```
+(Dockerfile抜粋)
+ENV DEV="make gcc git g++ automake curl wget autoconf build-essential libass-dev libfreetype6-dev libsdl1.2-dev libtheora-dev libtool libva-dev libvdpau-dev libvorbis-dev libxcb1-dev libxcb-shm0-dev libxcb-xfixes0-dev pkg-config texinfo zlib1g-dev libfdk-aac-dev"
+ENV FFMPEG_VERSION=4.2.4
+
+RUN sed -i.orig -r 's/^(deb.*main)$/\1 non-free contrib/g' /etc/apt/sources.list && \
+    apt-get update && \
+    apt-get -y install $DEV && \
+    apt-get -y install yasm libx264-dev libmp3lame-dev libopus-dev libvpx-dev && \
+    apt-get -y install libx265-dev libnuma-dev libfdk-aac1 && \
+    apt-get -y install libasound2 libass9 libvdpau1 libva-x11-2 libva-drm2 libxcb-shm0 libxcb-xfixes0 libxcb-shape0 libvorbisenc2 libtheora0 && \
+    apt-get -y install vainfo less ssh vim-tiny && \
+```
+
+でいけました。組み込みaacエンコーダでは192KbpsのCBRでエンコードしていましたが、libfdk_aacの場合は`-vbr 5`とVBRの最高品質でエンコードしてみています。これでもffprobeで見る限り平均ビットレートは160～180Kbpsくらいでむしろサイズは小さくなる傾向。
+
 ## チャプター設定
 
 今回、今まで利用していた録画環境での使い勝手を落としたくない、という点から、CM区間の前後にチャプターを打ちたいと思っていました(フレーム単位でCM判定してCMカットしたり、といったことまではやりたくなかった。単にCMを飛ばしたいときに飛ばせればよいだけ)。今回の環境でそういったことを行う方法も軽くググってみたんですが、どれもちょっと大仰な感じで、単純にノンモン区間を検知してチャプター設定するだけなら簡単なのでは？と思い、2時間プログラミングで作ったのが[set-chapters-at-silence](https://github.com/gitune/set-chapters-at-silence)です。エンコード処理の最後にこちらでチャプター打ち込みを行っています。
