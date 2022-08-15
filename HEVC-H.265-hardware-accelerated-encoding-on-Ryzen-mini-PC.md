@@ -296,6 +296,82 @@ idetフィルタで動画の冒頭18,000フレーム分を調べ、重複するT
 
 てな感じ。すごく悩みましたが、結局のところインターレース保持出来るメリットは大きいはず、と考え、H.264に戻ることにしました。結局ハードエンコもH.265も諦めることになってしまったなぁ。ちと残念。
 
+## Streaming用にハードエンコ復活(2022/08/15)
+
+これまで、基本encodeされたmp4ファイルを直接見る(Play)、というスタイルだったのでEPGStationのconfig.yml中のStreaming側の設定はいい加減な状態で放置していたんですが、PCやiPadのブラウザで直接見るときなどはインターレースなmp4のままだと微妙にツライ、というわけで、今さらながらStreaming用の設定を見直してみました。
+
+改めて設定するStreaming用設定は以前よりも目的がはっきりして、
+
+* PCやiPadなどプログレッシブ環境での視聴用に特化→過去の試行からdeinterlaceにはyadifを利用
+* オンデマンドに再生してもおうちサーバのファンがうるさくならないよう、ハードウェアエンコーダ(h246_vaapi)利用
+
+というような方針で行くことに。output formatはWindows/Android環境用のmp4とiOS環境用のHLSの2種類を用意しました。というわけでいきなり最終的なconfig.ymlの内容をば。とりあえずencodedな対象用設定のみ載せますが、tsやliveもinput/outputや `-re` optionの有無(live時や追っかけ再生があるts向けでは `-re` を付けておく必要がある)に気をつければ基本設定は同じです。
+
+```yaml
+        encoded:
+            mp4:
+                - name: 1080p
+                  cmd:
+                      '%FFMPEG% -dual_mono_mode main -ss %SS% -init_hw_device vaapi=hw -hwaccel_device /dev/dri/renderD128
+                      -filter_hw_device hw -i %INPUT% -vf yadif,format=nv12,hwupload -c:v h264_vaapi -rc_mode 1 -qp 28
+                      -threads 1 -c:a libfdk_aac -vbr 5 -sn -dn -ignore_unknown -tune fastdecode,zerolatency
+                      -movflags frag_keyframe+empty_moov+faststart+default_base_moof -y -f mp4 pipe:1'
+                - name: 720p
+                  cmd:
+                      '%FFMPEG% -dual_mono_mode main -ss %SS% -init_hw_device vaapi=hw -hwaccel_device /dev/dri/renderD128
+                      -filter_hw_device hw -i %INPUT% -vf yadif,format=nv12,hwupload,scale_vaapi=w=-2:h=720
+                      -c:v h264_vaapi -rc_mode 1 -qp 28 -threads 1 -c:a libfdk_aac -vbr 5 -sn -dn -ignore_unknown
+                      -tune fastdecode,zerolatency -movflags frag_keyframe+empty_moov+faststart+default_base_moof
+                      -y -f mp4 pipe:1'
+                - name: 480p
+                  cmd:
+                      '%FFMPEG% -dual_mono_mode main -ss %SS% -init_hw_device vaapi=hw -hwaccel_device /dev/dri/renderD128
+                      -filter_hw_device hw -i %INPUT% -vf yadif,format=nv12,hwupload,scale_vaapi=w=-2:h=480
+                      -c:v h264_vaapi -rc_mode 1 -qp 28 -threads 1 -c:a libfdk_aac -vbr 5 -sn -dn -ignore_unknown
+                      -tune fastdecode,zerolatency -movflags frag_keyframe+empty_moov+faststart+default_base_moof
+                      -y -f mp4 pipe:1'
+
+            hls:
+                - name: 1080p
+                  cmd:
+                      '%FFMPEG% -dual_mono_mode main -ss %SS% -init_hw_device vaapi=hw
+                      -hwaccel_device /dev/dri/renderD128 -filter_hw_device hw -i %INPUT% -threads 1
+                      -max_muxing_queue_size 1024 -f hls -hls_time 3 -hls_list_size 0 -hls_allow_cache 1
+                      -hls_segment_filename %streamFileDir%/stream%streamNum%-%09d.ts -hls_flags delete_segments
+                      -vf yadif,format=nv12,hwupload,scale_vaapi=w=1920:h=1080 -c:v h264_vaapi -rc_mode 1 -qp 28
+                      -c:a libfdk_aac -vbr 5 -sn -dn -ignore_unknown -tune fastdecode,zerolatency
+                      -flags +loop-global_header %OUTPUT%'
+                - name: 720p
+                  cmd:
+                      '%FFMPEG% -dual_mono_mode main -ss %SS% -init_hw_device vaapi=hw
+                      -hwaccel_device /dev/dri/renderD128 -filter_hw_device hw -i %INPUT% -threads 1
+                      -max_muxing_queue_size 1024 -f hls -hls_time 3 -hls_list_size 0 -hls_allow_cache 1
+                      -hls_segment_filename %streamFileDir%/stream%streamNum%-%09d.ts -hls_flags delete_segments
+                      -vf yadif,format=nv12,hwupload,scale_vaapi=w=1280:h=720 -c:v h264_vaapi -rc_mode 1 -qp 28
+                      -c:a libfdk_aac -vbr 5 -sn -dn -ignore_unknown -tune fastdecode,zerolatency
+                      -flags +loop-global_header %OUTPUT%'
+                - name: 480p
+                  cmd:
+                      '%FFMPEG% -dual_mono_mode main -ss %SS% -init_hw_device vaapi=hw
+                      -hwaccel_device /dev/dri/renderD128 -filter_hw_device hw -i %INPUT% -threads 1
+                      -max_muxing_queue_size 1024 -f hls -hls_time 3 -hls_list_size 0 -hls_allow_cache 1
+                      -hls_segment_filename %streamFileDir%/stream%streamNum%-%09d.ts -hls_flags delete_segments
+                      -vf yadif,format=nv12,hwupload,scale_vaapi=w=848:h=480 -c:v h264_vaapi -rc_mode 1 -qp 28
+                      -c:a libfdk_aac -vbr 5 -sn -dn -ignore_unknown -tune fastdecode,zerolatency
+                      -flags +loop-global_header %OUTPUT%'
+```
+
+それぞれ異なる3種類のサイズを選べるようにしました。指定しているffmpegのオプションについてざっと説明すると、
+
+* 上で書いた通りdeinterfacingはyadif利用、encoderはh246_vaapiという方針なので、video filterでyadifをかけた後ハードウェアサーフェスへuploadしてencodeしています。
+* mp4の場合は1080p用としてsourceが1440x1080でも1920x1080でもscalingなしで正しいaspect比で表示できたんですが、HLSの場合にDARの引き継ぎが上手くいっていないのか、sourceが1440x1080の時に4:3で表示されてしまう、という問題があったため正しいaspectで必ずscalingするようにしています。多少無駄＆劣化あるでしょうが仕方がない。ホントはmp4側と同様に処理しつつ、metadata(DAR)のみ16:9に固定できればbestだったんですが、いろいろ試行錯誤したもののそういった結果を得ることは出来ませんでした。
+* 音声のencodingにはこちらでもlibfdk_aacを使うようにしてみました。
+* h246_vaapiの画質parameterについてはもうすっかり忘れてしまったので手元に残っていた設定をそのまま使っていますが、上記設定で1080p時bitrateはだいたい8Mbps程度(=sourceのmpegtsの半分くらい)なのでStreaming用としてはまぁ良いかな、と思っています。
+
+ハードウェアエンコーダを使うため2つの端末で同時にStreamingを試みるとまずかったりするのだろうか…と思い実験してみましたが、特に何の問題もなく動作する様子(1080p×2本だと若干リソース不足で再生止まりがちでしたが)。CPU負荷も低い状態が保てていてファンがうるさくなることもありませんでした。
+
+というわけで、超久々にPC/スマホ向けStreaming設定を整理した、というお話でした。
+
 ## チャプター設定
 
 今回、今まで利用していた録画環境での使い勝手を落としたくない、という点から、CM区間の前後にチャプターを打ちたいと思っていました(フレーム単位でCM判定してCMカットしたり、といったことまではやりたくなかった。単にCMを飛ばしたいときに飛ばせればよいだけ)。今回の環境でそういったことを行う方法も軽くググってみたんですが、どれもちょっと大仰な感じで、単純にノンモン区間を検知してチャプター設定するだけなら簡単なのでは？と思い、2時間プログラミングで作ったのが[set-chapters-at-silence](https://github.com/gitune/set-chapters-at-silence)です。エンコード処理の最後にこちらでチャプター打ち込みを行っています。
