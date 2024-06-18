@@ -411,6 +411,8 @@ VLCとKodiを比較すると、画質的にはVLCの方が多少良いように�
 
 # メモ📝
 
-## mp4 movieのbitrateを確認するone-liner
+## mp4 movieの毎秒ごとのbitrateの推移を確認するone-liner
 
-```$ sec=0 total=0 ffprobe -show_entries frame=pkt_size,pkt_pts_time -of compact movie.mp4 2>/dev/null | while IFS="|" read dumm pts_time pkt_size; do time=$(echo -n "${pts_time}" | sed -r 's/.*time=([0-9]+)\..*$/\1/'); byte=$(echo -n "${pkt_size}" | sed -r 's/.*size=([0-9]+)$/\1/'); if [[ ${sec} -eq ${time} ]]; then total=$((${total} + ${byte})); else printf "%d, %d\n" "${sec}" "$((${total} * 8))"; sec=${time}; total=${byte}; fi; done```
+```
+$ sec=0 total=0 ffprobe -show_entries frame=pkt_size,pkt_pts_time -of compact movie.mp4 2>/dev/null | while IFS="|" read dumm pts_time pkt_size; do time=$(echo -n "${pts_time}" | sed -r 's/.*time=([0-9]+)\..*$/\1/'); byte=$(echo -n "${pkt_size}" | sed -r 's/.*size=([0-9]+)$/\1/'); if [[ ${sec} -eq ${time} ]]; then total=$((${total} + ${byte})); else printf "%d, %d\n" "${sec}" "$((${total} * 8))"; sec=${time}; total=${byte}; fi; done
+```
